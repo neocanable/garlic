@@ -236,7 +236,8 @@ static jd_node* find_exception_parent_node(jd_method *m, jd_node *node)
             continue;
 
         if (node_contains_exception_block(b, node) &&
-            b->parent != node) {
+            b->parent != node &&
+            !node_is_ancestor_of(node, b)) {
             if (result == NULL || 
                 (b->start_idx >= result->start_idx &&
                 b->end_idx <= result->end_idx))
@@ -497,38 +498,94 @@ static void create_exception_node(jd_method *m)
     }
 }
 
-static void fill_basic_blocks_to_exception(jd_method *m, jd_node *node)
+typedef struct basic_block_fill_frame {
+    jd_node *node;
+    bool     leave;
+    bool     add_blocks;
+} basic_block_fill_frame;
+
+/* Iterative, so a method with a very deep node tree cannot overflow the
+ * worker's stack, and guarded by `on_path` so a cycle in the node graph
+ * cannot make the walk run forever. */
+static void fill_basic_blocks_to_exception(jd_method *m, jd_node *node,
+                                           u1 *on_path)
 {
     if (node == NULL)
         node = lget_obj_first(m->nodes); // root node
 
-    for (int i = 0; i < node->children->size; ++i) {
-        jd_node *child = lget_obj(node->children, i);
+    list_object *stack = linit_object();
+    basic_block_fill_frame *root = make_obj(basic_block_fill_frame);
+    root->node = node;
+    root->leave = false;
+    root->add_blocks = false;
+    ladd_obj(stack, root);
 
-        if (node_is_exception(child)) {
-            fill_basic_blocks_to_exception(m, child);
+    while (stack->size > 0) {
+        basic_block_fill_frame *frame = lget_obj_last(stack);
+        lremove_object(stack, stack->size - 1);
+
+        jd_node *n = frame->node;
+        if (n == NULL || n->node_id < 0 ||
+            (size_t) n->node_id >= m->nodes->size)
+            continue;
+
+        if (frame->leave) {
+            on_path[n->node_id] = 0;
+            if (frame->add_blocks) {
+                list_object *blocks = basic_blocks_of_node(m, n);
+                add_basic_blocks(m, n, blocks);
+            }
+            continue;
         }
-        else if (node_is_try(child) ||
-                node_is_catch(child) ||
-                node_is_finally(child)) {
-            fill_basic_blocks_to_exception(m, child);
-            list_object *blocks = basic_blocks_of_node(m, child);
-            add_basic_blocks(m, child, blocks);
+
+        if (on_path[n->node_id])
+            continue;
+        on_path[n->node_id] = 1;
+
+        basic_block_fill_frame *leave = make_obj(basic_block_fill_frame);
+        leave->node = n;
+        leave->leave = true;
+        leave->add_blocks = frame->add_blocks;
+        ladd_obj(stack, leave);
+
+        if (n->children == NULL)
+            continue;
+
+        for (int i = n->children->size - 1; i >= 0; --i) {
+            jd_node *child = lget_obj(n->children, i);
+            if (!node_is_exception(child) &&
+                !node_is_try(child) &&
+                !node_is_catch(child) &&
+                !node_is_finally(child))
+                continue;
+
+            basic_block_fill_frame *enter = make_obj(basic_block_fill_frame);
+            enter->node = child;
+            enter->leave = false;
+            /* only try/catch/finally children get their blocks moved */
+            enter->add_blocks = !node_is_exception(child);
+            ladd_obj(stack, enter);
         }
     }
 }
 
 static void move_basic_blocks_to_exception(jd_method *m)
 {
+    if (m->nodes == NULL || m->nodes->size == 0)
+        return;
+
+    u1 *on_path = (u1 *) x_alloc(m->nodes->size);
+    memset(on_path, 0, m->nodes->size);
+
     for (int i = 0; i < m->nodes->size; ++i) {
         jd_node *node = lget_obj(m->nodes, i);
         if (node_is_exception(node)) {
-            fill_basic_blocks_to_exception(m, node);
+            fill_basic_blocks_to_exception(m, node, on_path);
         }
         else if (node_is_try(node) ||
                  node_is_catch(node) ||
                  node_is_finally(node)) {
-            fill_basic_blocks_to_exception(m, node);
+            fill_basic_blocks_to_exception(m, node, on_path);
             list_object *blocks = basic_blocks_of_node(m, node);
             add_basic_blocks(m, node, blocks);
         }
