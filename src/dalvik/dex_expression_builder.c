@@ -22,6 +22,19 @@ int dex_store_slot(jd_dex_ins *ins)
     return (int)i;
 }
 
+static jd_val* dex_safe_local_val(jd_val *val)
+{
+    if (val != NULL)
+        return val;
+    /* register never defined on this path (dead code); same placeholder as move_act */
+    val = stack_create_empty_val();
+    val->data->cname = (string) g_str_Object;
+    val->type = JD_VAR_REFERENCE_T;
+    val->ins = NULL;
+    val->name = str_create("unknown"); /* naming pass has already run */
+    return val;
+}
+
 static void dex_build_assignment(jd_exp *exp, jd_dex_ins *ins)
 {
     exp->data = make_obj(jd_exp_store);
@@ -37,9 +50,10 @@ static void dex_build_assignment(jd_exp *exp, jd_dex_ins *ins)
     int slot = dex_store_slot(ins);
     if (slot == -1)
         abort();
-    jd_val *val = ins->stack_out->local_vars[slot];
+    jd_val *val = dex_safe_local_val(ins->stack_out->local_vars[slot]);
     left->data = val;
-    val->stack_var->def_count ++;
+    if (val->stack_var != NULL)
+        val->stack_var->def_count ++;
 }
 
 jd_exp* get_store_right(jd_exp *store)
@@ -50,9 +64,11 @@ jd_exp* get_store_right(jd_exp *store)
 
 static void dex_local_variable_exp(jd_exp *exp, jd_val *val)
 {
+    val = dex_safe_local_val(val);
     exp->type = JD_EXPRESSION_LOCAL_VARIABLE;
     exp->data = val;
-    val->stack_var->use_count ++;
+    if (val->stack_var != NULL)
+        val->stack_var->use_count ++;
 }
 
 static void dex_move_expression(jd_exp *exp, jd_dex_ins *ins)
